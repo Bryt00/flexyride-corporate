@@ -511,6 +511,13 @@ PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', 'pk_test_d3a8258b3f4
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', 'sk_test_e7b9148c2e55a586632845e2760987654321dcba')
 PAYSTACK_CURRENCY = os.environ.get('PAYSTACK_CURRENCY', 'GHS')
 
+# Temporarily pause payment checkout while migrating payment gateway (e.g. Paystack -> Stripe)
+PAYMENT_MAINTENANCE_MODE = os.environ.get('PAYMENT_MAINTENANCE_MODE', 'True').strip().lower() in ('1', 'true', 'yes', 'on')
+PAYMENT_MAINTENANCE_MESSAGE = os.environ.get(
+    'PAYMENT_MAINTENANCE_MESSAGE',
+    'Online payment checkout is temporarily undergoing scheduled maintenance while we upgrade our payment gateway. Your booking request and quote remain saved.',
+)
+
 # --------------------------------------------------------------------------
 # Web Push (VAPID) Configuration (100% Free Browser Native Push)
 # --------------------------------------------------------------------------

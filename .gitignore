@@ -52,7 +52,7 @@ static_root/
 .env
 *.env
 .env.*
-.env.example
+!.env.example
 *.pem
 *.key
 *.cert
@@ -71,6 +71,10 @@ coverage.xml
 *.py,cover
 .hypothesis/
 .pytest_cache/
+tests.py
+tests/
+test_*.py
+*_test.py
 
 # Type checkers and linters
 .mypy_cache/
@@ -122,9 +126,14 @@ _*_build/
 *.dump
 dump.rdb
 *.sqlite3.bak*
+tmp/
+*.tmp
 
 # AI / IDE Agent Artifacts
 .gemini/
 brain/
 scratch/
+
+# Local Documentation & Specs
+docs/
 

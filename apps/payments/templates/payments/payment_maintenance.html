@@ -1,0 +1,209 @@
+{% extends 'portal/base_portal.html' %}
+
+{% block title %}Payment Maintenance - {{ req.request_number }} | FlexyRide Corporate{% endblock %}
+
+{% block content %}
+<style>
+    .pm-card {
+        background: #1e1e1e;
+        border: 1px solid #333333;
+        border-radius: 6px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+        color: #b8b8b8;
+    }
+    .theme-light .pm-card {
+        background: #ffffff;
+        border: 1px solid #dee2e6;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+        color: #555555;
+    }
+
+    .pm-section-header p {
+        font-size: 13px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: #73A233;
+        margin-bottom: 6px;
+    }
+    .pm-section-header h2 {
+        font-size: 26px;
+        font-weight: 700;
+        line-height: 1.25;
+        color: #ffffff;
+        margin: 0;
+    }
+    .theme-light .pm-section-header h2 {
+        color: #212529;
+    }
+    .pm-accent-bar {
+        width: 56px;
+        height: 3px;
+        background: #8CC63F;
+        margin-top: 12px;
+    }
+
+    .pm-summary-box {
+        background: #181818;
+        border: 1px solid #333333;
+        border-radius: 6px;
+    }
+    .theme-light .pm-summary-box {
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+    }
+
+    .pm-service-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 16px;
+    }
+    .pm-service-icon {
+        width: 48px;
+        height: 48px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #181818;
+        border: 1px solid #333333;
+        border-radius: 4px;
+        color: #8CC63F;
+    }
+    .theme-light .pm-service-icon {
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+        color: #73A233;
+    }
+
+    .pm-label {
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #94a3b8;
+    }
+    .theme-light .pm-label {
+        color: #797979;
+    }
+    .pm-value {
+        font-size: 15px;
+        font-weight: 700;
+        color: #ffffff;
+    }
+    .theme-light .pm-value {
+        color: #212529;
+    }
+
+    .pm-btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 10px 18px;
+        border-radius: 4px;
+        background: #8CC63F;
+        border: 2px solid #8CC63F;
+        color: #121212;
+        font-size: 14px;
+        font-weight: 700;
+        text-decoration: none;
+        transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .pm-btn-primary:hover {
+        background: #73A233;
+        border-color: #73A233;
+        color: #ffffff;
+    }
+
+    .pm-btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 10px 18px;
+        border-radius: 4px;
+        background: transparent;
+        border: 2px solid #495057;
+        color: #ffffff;
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+        transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .pm-btn-secondary:hover {
+        background: #2b2b2b;
+        border-color: #6c757d;
+    }
+    .theme-light .pm-btn-secondary {
+        border-color: #ced4da;
+        color: #212529;
+    }
+    .theme-light .pm-btn-secondary:hover {
+        background: #f8f9fa;
+        border-color: #adb5bd;
+    }
+</style>
+
+<div class="max-w-2xl mx-auto py-4">
+    <div class="pm-card p-6 sm:p-8 space-y-6">
+        <div class="pm-section-header">
+            <p>Payment Gateway Maintenance</p>
+            <h2>Online Checkout Temporarily Paused</h2>
+            <div class="pm-accent-bar"></div>
+        </div>
+
+        <div class="pm-service-item">
+            <div class="pm-service-icon">
+                <i data-lucide="wrench" class="w-5 h-5"></i>
+            </div>
+            <div class="space-y-2">
+                <h3 class="text-base font-bold pm-value">Gateway Upgrade in Progress</h3>
+                <p class="text-sm leading-relaxed">
+                    {{ maintenance_message }}
+                </p>
+            </div>
+        </div>
+
+        <div class="pm-summary-box p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+                <div class="pm-label">Booking Reference</div>
+                <div class="pm-value font-mono mt-1">{{ req.request_number }}</div>
+            </div>
+            <div>
+                <div class="pm-label">Quoted Amount</div>
+                <div class="pm-value mt-1">
+                    {% if quote %}
+                        {{ currency|default:"GHS" }} {{ quote.final_customer_price|floatformat:2 }}
+                    {% else %}
+                        --
+                    {% endif %}
+                </div>
+            </div>
+            <div>
+                <div class="pm-label">Booking Status</div>
+                <div class="pm-value mt-1">Quote Saved</div>
+            </div>
+        </div>
+
+        <p class="text-xs leading-relaxed">
+            Existing invoices, printable tax receipts, and account statements remain accessible. Need urgent dispatch assistance? Contact FlexyRide Operations and reference <strong>{{ req.request_number }}</strong>.
+        </p>
+
+        <div class="flex flex-wrap items-center gap-3 pt-2">
+            <a href="{% url 'portal_dashboard' %}" class="pm-btn-primary">
+                <i data-lucide="arrow-left" class="w-4 h-4"></i>
+                <span>Return to Dashboard</span>
+            </a>
+            <a href="{% url 'portal_request_details' request_id=req.request_number %}" class="pm-btn-secondary">
+                <i data-lucide="file-text" class="w-4 h-4"></i>
+                <span>View Request Details</span>
+            </a>
+            <a href="{% url 'portal_customer_invoices' %}" class="pm-btn-secondary">
+                <i data-lucide="receipt" class="w-4 h-4"></i>
+                <span>View Invoices</span>
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

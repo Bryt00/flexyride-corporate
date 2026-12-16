@@ -3,12 +3,15 @@ Compliance and regulatory verification views for FlexyRide Corporate.
 Implements the Paystack Compliance & Provider Verification Dashboard (Sections 2, 7, 8, 9, 10, 11, 14).
 """
 
+import logging
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.contrib import messages
-from django.http import HttpResponse, HttpResponseForbidden, FileResponse, Http404
+from django.http import HttpResponse, HttpResponseForbidden, FileResponse, Http404, JsonResponse
 from django.utils import timezone
 from django.db.models import Q
+
+logger = logging.getLogger(__name__)
 
 from accounts.models import ProviderCompany
 from fleet.models import Vehicle
@@ -386,3 +389,30 @@ def compliance_download_document_view(request, doc_id):
         return response
     except Exception:
         raise Http404("File could not be loaded from storage.")
+
+
+@login_required
+def scan_compliance_document_api(request):
+    """
+    API endpoint for real-time document OCR and compliance entity extraction.
+    Used by the vehicle listing Stepper form and provider compliance vault to
+    automatically populate document numbers, expiry dates, and issuing authorities.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'Method not allowed. Use POST.'}, status=405)
+
+    doc_file = request.FILES.get('document_file')
+    if not doc_file:
+        return JsonResponse({'success': False, 'error': 'No document_file provided in request.'}, status=400)
+
+    from compliance.ocr import scan_compliance_document
+    try:
+        result = scan_compliance_document(doc_file, filename=doc_file.name)
+        return JsonResponse(result)
+    except Exception as e:
+        logger.exception("Error scanning compliance document")
+        return JsonResponse({
+            'success': False,
+            'error': f"Failed to process document: {str(e)}"
+        }, status=500)
+

@@ -137,4 +137,69 @@
             }
         }
     }
+
+    // --- Local OCR Auto-Fill for Compliance Document Vault ---
+    (function() {
+        const fileInput = document.querySelector('#uploadDocModal input[name="document_file"]');
+        if (!fileInput) return;
+
+        fileInput.addEventListener('change', async () => {
+            const file = fileInput.files[0];
+            if (!file) return;
+
+            const docNumInput = document.querySelector('#uploadDocModal input[name="document_number"]');
+            const authInput = document.querySelector('#uploadDocModal input[name="issuing_authority"]');
+            const issueInput = document.querySelector('#uploadDocModal input[name="issue_date"]');
+            const expiryInput = document.querySelector('#uploadDocModal input[name="expiry_date"]');
+
+            const origPlaceholder = docNumInput ? docNumInput.placeholder : '';
+            if (docNumInput) {
+                docNumInput.placeholder = "Scanning certificate with OCR...";
+                docNumInput.classList.add('animate-pulse');
+            }
+
+            const formData = new FormData();
+            formData.append('document_file', file);
+            const csrfEl = document.querySelector('#uploadDocModal [name=csrfmiddlewaretoken]');
+            if (csrfEl) formData.append('csrfmiddlewaretoken', csrfEl.value);
+
+            try {
+                const response = await fetch("{% url 'portal_compliance_scan_document' %}", {
+                    method: 'POST',
+                    body: formData,
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                });
+
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const res = await response.json();
+
+                if (res.success && res.data) {
+                    const d = res.data;
+                    if (docNumInput && d.document_number) {
+                        docNumInput.value = d.document_number;
+                        docNumInput.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                    if (authInput && d.issuing_authority) {
+                        authInput.value = d.issuing_authority;
+                        authInput.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                    if (issueInput && d.issue_date) {
+                        issueInput.value = d.issue_date;
+                        issueInput.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                    if (expiryInput && d.expiry_date) {
+                        expiryInput.value = d.expiry_date;
+                        expiryInput.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                }
+            } catch (err) {
+                console.info("OCR scan fallback to manual input:", err);
+            } finally {
+                if (docNumInput) {
+                    docNumInput.placeholder = origPlaceholder;
+                    docNumInput.classList.remove('animate-pulse');
+                }
+            }
+        });
+    })();
 </script>

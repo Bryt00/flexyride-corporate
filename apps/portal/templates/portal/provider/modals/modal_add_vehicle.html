@@ -642,4 +642,112 @@
             });
         }
     })();
+
+    // --- Local OCR Auto-Fill Engine for Vehicle Compliance Docs ---
+    (function() {
+        async function runLocalOcrScan(file, targets) {
+            if (!file) return;
+
+            // Visual feedback - indicate scanning
+            const origPlaceholders = {};
+            for (const [key, el] of Object.entries(targets)) {
+                if (el && el.tagName === 'INPUT') {
+                    origPlaceholders[key] = el.placeholder;
+                    el.placeholder = "Scanning with OCR...";
+                    el.classList.add('animate-pulse');
+                }
+            }
+
+            const formData = new FormData();
+            formData.append('document_file', file);
+            const csrfEl = document.querySelector('#addVehicleModal [name=csrfmiddlewaretoken]');
+            if (csrfEl) {
+                formData.append('csrfmiddlewaretoken', csrfEl.value);
+            }
+
+            try {
+                const response = await fetch("{% url 'portal_compliance_scan_document' %}", {
+                    method: 'POST',
+                    body: formData,
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                    }
+                });
+
+                if (!response.ok) throw new Error(`HTTP error ${response.status}`);
+                const result = await response.json();
+
+                if (result.success && result.data) {
+                    const d = result.data;
+                    if (targets.doc_num && d.document_number) {
+                        targets.doc_num.value = d.document_number;
+                        targets.doc_num.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                    if (targets.expiry && d.expiry_date) {
+                        targets.expiry.value = d.expiry_date;
+                        targets.expiry.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                    }
+                    if (targets.plate && d.registration_number) {
+                        if (!targets.plate.value) {
+                            targets.plate.value = d.registration_number;
+                            targets.plate.classList.add('border-emerald-500', 'bg-emerald-950/20');
+                        }
+                    }
+                }
+            } catch (err) {
+                console.info("OCR local scan completed or manual entry requested:", err);
+            } finally {
+                // Restore placeholders and remove pulse
+                for (const [key, el] of Object.entries(targets)) {
+                    if (el && el.tagName === 'INPUT') {
+                        if (origPlaceholders[key]) el.placeholder = origPlaceholders[key];
+                        el.classList.remove('animate-pulse');
+                    }
+                }
+            }
+        }
+
+        // 1. Roadworthiness Certificate listener
+        const rwFileInput = document.querySelector('input[name="roadworthiness_file"]');
+        if (rwFileInput) {
+            rwFileInput.addEventListener('change', () => {
+                const file = rwFileInput.files[0];
+                if (file) {
+                    runLocalOcrScan(file, {
+                        doc_num: document.querySelector('input[name="roadworthiness_doc_number"]'),
+                        expiry: document.querySelector('input[name="roadworthiness_expiry_date"]'),
+                        plate: document.querySelector('input[name="registration_number"]')
+                    });
+                }
+            });
+        }
+
+        // 2. Vehicle Registration Document listener
+        const regFileInput = document.querySelector('input[name="registration_doc_file"]');
+        if (regFileInput) {
+            regFileInput.addEventListener('change', () => {
+                const file = regFileInput.files[0];
+                if (file) {
+                    runLocalOcrScan(file, {
+                        doc_num: document.querySelector('input[name="registration_doc_number"]'),
+                        plate: document.querySelector('input[name="registration_number"]')
+                    });
+                }
+            });
+        }
+
+        // 3. Insurance Policy listener
+        const insFileInput = document.querySelector('input[name="insurance_file"]');
+        if (insFileInput) {
+            insFileInput.addEventListener('change', () => {
+                const file = insFileInput.files[0];
+                if (file) {
+                    runLocalOcrScan(file, {
+                        doc_num: document.querySelector('input[name="insurance_doc_number"]'),
+                        expiry: document.querySelector('input[name="insurance_expiry_date"]')
+                    });
+                }
+            });
+        }
+    })();
 </script>

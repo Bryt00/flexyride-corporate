@@ -65,3 +65,9 @@ urllib3>=2.2.0
 # 10. PDF Generation & Document Compliance (Paystack Evidence Reports)
 # ------------------------------------------------------------------------------
 reportlab>=4.1.0
+
+# ------------------------------------------------------------------------------
+# 11. Document OCR & Compliance Parsing (Tesseract & PDF text extraction)
+# ------------------------------------------------------------------------------
+pytesseract>=0.3.10
+pdfplumber>=0.10.0

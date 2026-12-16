@@ -290,3 +290,49 @@ class PaystackComplianceTests(TestCase):
 
         doc_expired.refresh_from_db()
         self.assertEqual(doc_expired.status, ComplianceDocument.Status.EXPIRED)
+
+    def test_local_ocr_text_parsing(self):
+        """Test regex entity extraction on Ghanaian DVLA roadworthiness and registration text."""
+        from compliance.ocr import parse_dvla_document_text
+
+        sample_dvla_text = (
+            "DRIVER AND VEHICLE LICENSING AUTHORITY (DVLA) GHANA\n"
+            "CERTIFICATE OF ROADWORTHINESS\n"
+            "Certificate Number: DVLA-RW-2024-88492\n"
+            "Vehicle Reg No: GN-4821-24\n"
+            "Date of Examination: 15/03/2024\n"
+            "Valid Until (Expiry): 14/03/2026\n"
+        )
+        parsed = parse_dvla_document_text(sample_dvla_text)
+        self.assertEqual(parsed['document_number'], 'DVLA-RW-2024-88492')
+        self.assertEqual(parsed['registration_number'], 'GN-4821-24')
+        self.assertEqual(parsed['issue_date'], '2024-03-15')
+        self.assertEqual(parsed['expiry_date'], '2026-03-14')
+        self.assertEqual(parsed['issuing_authority'], 'DVLA Ghana')
+
+    def test_scan_document_api_endpoint(self):
+        """Test the real-time compliance document scanning AJAX endpoint."""
+        import io
+        from reportlab.lib.pagesizes import letter
+        from reportlab.pdfgen import canvas
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=letter)
+        c.drawString(100, 750, 'DRIVER AND VEHICLE LICENSING AUTHORITY (DVLA) GHANA')
+        c.drawString(100, 720, 'Certificate Number: DVLA-RW-2024-99120')
+        c.drawString(100, 690, 'Registration Mark: GW-5500-24')
+        c.drawString(100, 660, 'Valid Until: 09/05/2026')
+        c.save()
+
+        pdf_file = SimpleUploadedFile('rw_doc.pdf', buf.getvalue(), content_type='application/pdf')
+
+        self.client.force_login(self.provider_user)
+        resp = self.client.post('/api/compliance/scan-document/', {'document_file': pdf_file})
+        self.assertEqual(resp.status_code, 200)
+        json_data = resp.json()
+        self.assertTrue(json_data['success'])
+        self.assertEqual(json_data['data']['document_number'], 'DVLA-RW-2024-99120')
+        self.assertEqual(json_data['data']['registration_number'], 'GW-5500-24')
+        self.assertEqual(json_data['data']['expiry_date'], '2026-05-09')
+

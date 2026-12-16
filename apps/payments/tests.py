@@ -1,7 +1,7 @@
 from decimal import Decimal
 import json
 from unittest.mock import patch, MagicMock
-from django.test import TestCase, Client
+from django.test import TestCase, Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
@@ -14,6 +14,7 @@ from payments.models import PaymentTransaction
 from payments import paystack
 
 
+@override_settings(PAYMENT_MAINTENANCE_MODE=False)
 class PaystackSplitCheckoutTests(TestCase):
     def setUp(self):
         self.client = Client()
@@ -192,3 +193,86 @@ class PaystackSplitCheckoutTests(TestCase):
         with patch.object(settings, 'PAYSTACK_SECRET_KEY', secret):
             self.assertTrue(paystack.verify_webhook_signature(payload, computed))
             self.assertFalse(paystack.verify_webhook_signature(payload, "invalid_sig"))
+
+
+@override_settings(
+    PAYMENT_MAINTENANCE_MODE=True,
+    PAYMENT_MAINTENANCE_MESSAGE='Checkout is temporarily paused during payment gateway migration.',
+)
+class PaymentMaintenanceModeTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.customer_user = User.objects.create_user(
+            username='maint_corp_user',
+            email='maint@apexenergy.gh',
+            role=User.Role.CUSTOMER,
+            password='TestPassword123!',
+        )
+        self.company = CorporateCustomer.objects.create(
+            company_name='Maint Corp Ltd',
+            contact_email='maint@apexenergy.gh',
+            contact_phone='+233 30 200 1111',
+            status=CorporateCustomer.Status.APPROVED,
+            preferred_currency='GHS',
+        )
+        CompanyEmployee.objects.create(
+            company=self.company,
+            user=self.customer_user,
+            can_approve_requests=True,
+        )
+        self.trip_request = TransportationRequest.objects.create(
+            request_number='FRC-20261216-0001',
+            customer=self.company,
+            requester=self.customer_user,
+            journey_type='ONE_WAY',
+            pickup_address='Airport Residential, Accra',
+            destination_address='Tema Port',
+            departure_datetime=timezone.now() + timezone.timedelta(days=1),
+            requested_vehicle_category='EXECUTIVE',
+            passenger_count=1,
+            booking_status=TransportationRequest.BookingStatus.QUOTE_AVAILABLE,
+        )
+        broker = User.objects.create_user(
+            username='maint_broker',
+            email='maint_broker@flexyride.com',
+            role=User.Role.BROKER,
+            is_staff=True,
+            password='TestPassword123!',
+        )
+        CustomerQuote.objects.create(
+            request=self.trip_request,
+            provider_cost=Decimal('800.00'),
+            margin_amount=Decimal('200.00'),
+            final_customer_price=Decimal('1000.00'),
+            status=CustomerQuote.Status.SENT,
+            created_by=broker,
+        )
+
+    def test_get_checkout_renders_maintenance_page_with_503(self):
+        self.client.login(username='maint_corp_user', password='TestPassword123!')
+        url = reverse('portal_payment', kwargs={'request_id': self.trip_request.request_number})
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 503)
+        self.assertTemplateUsed(response, 'payments/payment_maintenance.html')
+        self.assertContains(response, 'Online Checkout Temporarily Paused', status_code=503)
+        self.assertContains(response, 'Checkout is temporarily paused during payment gateway migration.', status_code=503)
+        self.assertContains(response, self.trip_request.request_number, status_code=503)
+        self.assertNotContains(response, 'Authorize Trip Payment', status_code=503)
+
+    @patch('payments.paystack.verify_transaction')
+    def test_post_checkout_is_blocked_during_maintenance(self, mock_verify):
+        self.client.login(username='maint_corp_user', password='TestPassword123!')
+        url = reverse('portal_payment', kwargs={'request_id': self.trip_request.request_number})
+
+        response = self.client.post(url, {'payment_method': 'CARD', 'paystack_reference': 'PAY-BLOCKED'})
+        self.assertEqual(response.status_code, 503)
+        mock_verify.assert_not_called()
+        self.assertEqual(PaymentTransaction.objects.count(), 0)
+
+    def test_invoices_remain_accessible_during_checkout_maintenance(self):
+        self.client.login(username='maint_corp_user', password='TestPassword123!')
+        url = reverse('portal_customer_invoices')
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)

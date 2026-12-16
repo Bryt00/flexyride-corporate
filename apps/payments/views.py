@@ -2,6 +2,7 @@
 import json
 import uuid
 from decimal import Decimal
+from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import HttpResponse
 from django.contrib.auth.decorators import login_required, user_passes_test
@@ -28,6 +29,25 @@ def payment_view(request, request_id='FRC-00000000'):
     company = _get_customer_company(request.user)
     req = get_object_or_404(TransportationRequest, request_number=request_id, customer=company)
     quote = req.customer_quotes.filter(status__in=['ACCEPTED', 'SENT', 'DRAFT']).order_by('-created_at').first()
+
+    if getattr(settings, 'PAYMENT_MAINTENANCE_MODE', False):
+        return render(
+            request,
+            'payments/payment_maintenance.html',
+            {
+                'req': req,
+                'quote': quote,
+                'request_id': request_id,
+                'active_tab': 'requests',
+                'currency': getattr(settings, 'PAYSTACK_CURRENCY', 'GHS'),
+                'maintenance_message': getattr(
+                    settings,
+                    'PAYMENT_MAINTENANCE_MESSAGE',
+                    'Online payment checkout is temporarily undergoing scheduled maintenance while we upgrade our payment gateway.',
+                ),
+            },
+            status=503,
+        )
 
     payment_ref = f"PAY-{req.request_number[-8:]}-{uuid.uuid4().hex[:6].upper()}"
     paystack_public_key = paystack.get_public_key()
