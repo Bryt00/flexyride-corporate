@@ -186,30 +186,23 @@ def request_details_view(request, request_id='FRC-00000000'):
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'cancel_booking':
+            from payments.services import process_booking_cancellation
+
             reason = request.POST.get('reason', 'Customer requested cancellation')
-            CancellationRequest.objects.create(
-                request=req,
-                cancelled_by=request.user,
-                reason=reason,
-                status='APPROVED'
-            )
-            req.booking_status = TransportationRequest.BookingStatus.CANCELLED
-            req.save()
+            process_booking_cancellation(req, actor=request.user, reason=reason)
             messages.success(request, f"Booking {req.request_number} has been cancelled.")
             if is_staff_or_broker:
                 return redirect('portal_broker_dispatches')
             return redirect('portal_dashboard')
 
         elif action == 'accept_quote':
+            from payments.services import accept_quote_for_payment
+
             quote_id = request.POST.get('quote_id')
             quote = CustomerQuote.objects.filter(id=quote_id, request=req).first()
             if quote:
-                quote.status = CustomerQuote.Status.ACCEPTED
-                quote.customer_decision_at = timezone.now()
-                quote.save()
-                req.booking_status = TransportationRequest.BookingStatus.CONFIRMED
-                req.save()
-                messages.success(request, f"Quote accepted! Proceeding to payment.")
+                accept_quote_for_payment(req, quote)
+                messages.success(request, "Quote accepted! Complete payment to confirm your booking.")
                 return redirect('portal_payment', request_id=req.request_number)
 
         elif action == 'decline_quote':
@@ -273,12 +266,10 @@ def quote_ready_view(request, request_id='FRC-00000000'):
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'accept_quote' and quote:
-            quote.status = CustomerQuote.Status.ACCEPTED
-            quote.customer_decision_at = timezone.now()
-            quote.save()
-            req.booking_status = TransportationRequest.BookingStatus.CONFIRMED
-            req.save()
-            messages.success(request, "Quote accepted!")
+            from payments.services import accept_quote_for_payment
+
+            accept_quote_for_payment(req, quote)
+            messages.success(request, "Quote accepted! Complete payment to confirm your booking.")
             return redirect('portal_payment', request_id=req.request_number)
         elif action == 'decline_quote' and quote:
             quote.status = CustomerQuote.Status.DECLINED

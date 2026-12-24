@@ -23,12 +23,10 @@ def quote_ready_view(request, request_id='FRC-00000000'):
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'accept_quote' and quote:
-            quote.status = CustomerQuote.Status.ACCEPTED
-            quote.customer_decision_at = timezone.now()
-            quote.save()
-            req.booking_status = TransportationRequest.BookingStatus.CONFIRMED
-            req.save()
-            messages.success(request, "Quote accepted!")
+            from payments.services import accept_quote_for_payment
+
+            accept_quote_for_payment(req, quote)
+            messages.success(request, "Quote accepted! Complete payment to confirm your booking.")
             return redirect('portal_payment', request_id=req.request_number)
         elif action == 'decline_quote' and quote:
             quote.status = CustomerQuote.Status.DECLINED

@@ -1,6 +1,6 @@
 from decimal import Decimal
 from unittest.mock import patch
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from accounts.models import User, CorporateCustomer, CompanyEmployee, ProviderCompany
 
 
@@ -51,6 +51,7 @@ class AccountsModelTests(TestCase):
         self.assertEqual(provider.status, ProviderCompany.Status.APPROVED)
         self.assertEqual(str(provider), "Swift Executive Transport [Approved]")
 
+    @override_settings(PAYMENT_PROVIDER='paystack')
     @patch('payments.paystack.create_subaccount')
     def test_provider_subaccount_code_creation_with_bank_details(self, mock_create):
         """Test creating an approved provider with bank details auto-generates Paystack subaccount code."""
@@ -79,6 +80,7 @@ class AccountsModelTests(TestCase):
         self.assertTrue(provider.paystack_subaccount_code.startswith("ACCT_"))
         self.assertIsNotNone(provider.paystack_subaccount_synced_at)
 
+    @override_settings(PAYMENT_PROVIDER='paystack')
     @patch('payments.paystack.create_subaccount')
     def test_provider_subaccount_code_with_mocked_paystack_api(self, mock_create):
         """Test Paystack create_subaccount API response properly populates subaccount code and status."""
@@ -105,6 +107,7 @@ class AccountsModelTests(TestCase):
         self.assertEqual(provider.paystack_subaccount_status, "Active on Paystack")
         self.assertIsNotNone(provider.paystack_subaccount_synced_at)
 
+    @override_settings(PAYMENT_PROVIDER='paystack')
     @patch('payments.paystack.create_subaccount')
     def test_provider_pending_does_not_create_subaccount_until_approved(self, mock_create):
         """Test a provider created with PENDING status does not create subaccount until approved."""
@@ -134,6 +137,7 @@ class AccountsModelTests(TestCase):
         self.assertTrue(bool(provider.paystack_subaccount_code))
         self.assertTrue(provider.paystack_subaccount_code.startswith("ACCT_"))
 
+    @override_settings(PAYMENT_PROVIDER='paystack')
     @patch('payments.paystack.create_subaccount')
     def test_provider_momo_subaccount_code_creation(self, mock_create):
         """Test creating a provider with Mobile Money channel generates subaccount code."""
@@ -162,6 +166,7 @@ class AccountsModelTests(TestCase):
         self.assertTrue(bool(provider.paystack_subaccount_code))
         self.assertTrue(provider.paystack_subaccount_code.startswith("ACCT_"))
 
+    @override_settings(PAYMENT_PROVIDER='paystack')
     @patch('payments.paystack.resolve_account_number')
     def test_provider_admin_form_paystack_account_resolution(self, mock_resolve):
         """Test ProviderCompanyAdminForm resolves account name via Paystack."""
@@ -187,5 +192,27 @@ class AccountsModelTests(TestCase):
         form = ProviderCompanyAdminForm(data=form_data)
         self.assertTrue(form.is_valid(), form.errors)
         self.assertEqual(form.cleaned_data['account_name'], 'KOFI MENSAH ENTERPRISE')
+
+    @override_settings(PAYMENT_PROVIDER='stripe')
+    @patch('payments.paystack.create_subaccount')
+    def test_provider_save_skips_paystack_sync_when_stripe_active(self, mock_create):
+        """With Stripe active, saving/approving a provider does not call Paystack."""
+        provider = ProviderCompany.objects.create(
+            company_name="Stripe Ledger Transit",
+            registration_number="DVLA-GH-STRIPE-05",
+            contact_person="Yaw Boateng",
+            phone="+233240101010",
+            email="dispatch@stripeledger.gh",
+            status=ProviderCompany.Status.APPROVED,
+            payout_channel=ProviderCompany.PayoutChannel.BANK,
+            settlement_bank="040100",
+            account_number="04010011223344",
+        )
+        mock_create.assert_not_called()
+        self.assertIsNone(provider.paystack_subaccount_code)
+        self.assertTrue(provider.paystack_ready)
+        sync_res = provider.sync_paystack_subaccount()
+        self.assertTrue(sync_res.get('skipped'))
+        mock_create.assert_not_called()
 
 

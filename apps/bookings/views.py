@@ -132,30 +132,41 @@ def request_details_view(request, request_id='FRC-00000000'):
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'cancel_booking':
+            from payments.services import process_booking_cancellation
+
             reason = request.POST.get('reason', 'Customer requested cancellation')
-            CancellationRequest.objects.create(
-                request=req,
-                cancelled_by=request.user,
+            fee_waived = bool(is_staff_or_broker and request.POST.get('fee_waived') in ('1', 'true', 'on'))
+            outcome = process_booking_cancellation(
+                req,
+                actor=request.user,
                 reason=reason,
-                status='APPROVED'
+                fee_waived=fee_waived,
             )
-            req.booking_status = TransportationRequest.BookingStatus.CANCELLED
-            req.save()
-            messages.success(request, f"Booking {req.request_number} has been cancelled.")
+            refund_amt = outcome['policy']['refund_amount']
+            if outcome['refund'].get('succeeded'):
+                messages.success(
+                    request,
+                    f"Booking {req.request_number} cancelled. A refund of {refund_amt:,.2f} has been issued via Stripe.",
+                )
+            elif refund_amt > 0:
+                messages.info(
+                    request,
+                    f"Booking {req.request_number} cancelled. Refund of {refund_amt:,.2f} is queued for finance processing.",
+                )
+            else:
+                messages.success(request, f"Booking {req.request_number} has been cancelled ({outcome['policy']['policy_applied']}).")
             if is_staff_or_broker:
                 return redirect('portal_broker_dispatches')
             return redirect('portal_dashboard')
 
         elif action == 'accept_quote':
+            from payments.services import accept_quote_for_payment
+
             quote_id = request.POST.get('quote_id')
             quote = CustomerQuote.objects.filter(id=quote_id, request=req).first()
             if quote:
-                quote.status = CustomerQuote.Status.ACCEPTED
-                quote.customer_decision_at = timezone.now()
-                quote.save()
-                req.booking_status = TransportationRequest.BookingStatus.CONFIRMED
-                req.save()
-                messages.success(request, f"Quote accepted! Proceeding to payment.")
+                accept_quote_for_payment(req, quote)
+                messages.success(request, "Quote accepted! Complete payment to confirm your booking.")
                 return redirect('portal_payment', request_id=req.request_number)
 
         elif action == 'decline_quote':

@@ -113,6 +113,37 @@ def send_ride_reminder_email_async(self, request_id, reminder_type='2h'):
         raise self.retry(exc=exc)
 
 
+@shared_task(name='notifications.send_payment_failed_email_async', bind=True, max_retries=3, default_retry_delay=60)
+def send_payment_failed_email_async(self, payment_id, failure_reason=''):
+    """Asynchronous Celery worker task to dispatch payment failed / retry email."""
+    from payments.models import PaymentTransaction
+    from notifications.email_service import _send_payment_failed_email_worker
+
+    try:
+        payment = PaymentTransaction.objects.get(id=payment_id)
+        return _send_payment_failed_email_worker(payment, failure_reason)
+    except Exception as exc:
+        logger.error(f"Error in send_payment_failed_email_async task: {exc}")
+        raise self.retry(exc=exc)
+
+
+@shared_task(name='notifications.send_cancellation_refund_email_async', bind=True, max_retries=3, default_retry_delay=60)
+def send_cancellation_refund_email_async(self, request_id, cancellation_id, payment_id=None, refund_info=None):
+    """Asynchronous Celery worker task to dispatch cancellation & refund email."""
+    from bookings.models import CancellationRequest, TransportationRequest
+    from payments.models import PaymentTransaction
+    from notifications.email_service import _send_cancellation_refund_email_worker
+
+    try:
+        req = TransportationRequest.objects.get(id=request_id)
+        cancel_rec = CancellationRequest.objects.get(id=cancellation_id)
+        payment = PaymentTransaction.objects.get(id=payment_id) if payment_id else None
+        return _send_cancellation_refund_email_worker(req, cancel_rec, payment, refund_info or {})
+    except Exception as exc:
+        logger.error(f"Error in send_cancellation_refund_email_async task: {exc}")
+        raise self.retry(exc=exc)
+
+
 @shared_task(name='notifications.dispatch_ride_reminders_task')
 def dispatch_ride_reminders_task():
     """

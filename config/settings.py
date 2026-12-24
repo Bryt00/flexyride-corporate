@@ -505,8 +505,15 @@ UNFOLD = {
 }
 
 # --------------------------------------------------------------------------
-# Paystack Payment Gateway Configuration
+# Payment Gateway Configuration (Stripe Primary / Legacy Paystack Fallback)
 # --------------------------------------------------------------------------
+PAYMENT_PROVIDER = os.environ.get('PAYMENT_PROVIDER', 'stripe').strip().lower()
+
+STRIPE_PUBLISHABLE_KEY = os.environ.get('STRIPE_PUBLISHABLE_KEY', '')
+STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY', '')
+STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET', '')
+STRIPE_CURRENCY = os.environ.get('STRIPE_CURRENCY', 'GBP').strip().upper()
+
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', 'pk_test_d3a8258b3f46f497743956e1871234567890abcd')
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', 'sk_test_e7b9148c2e55a586632845e2760987654321dcba')
 PAYSTACK_CURRENCY = os.environ.get('PAYSTACK_CURRENCY', 'GHS')

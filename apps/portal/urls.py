@@ -55,6 +55,7 @@ urlpatterns = [
     path('passenger/track/<str:tracking_token>/', views.passenger_tracking_view, name='portal_passenger_tracking'),
     path('admin-metrics/', views.admin_metrics_view, name='portal_admin_metrics'),
     # Financial, Webhook & Print Routes
+    path('payments/stripe/webhook/', views.stripe_webhook_view, name='portal_stripe_webhook'),
     path('payments/paystack/webhook/', views.paystack_webhook_view, name='portal_paystack_webhook'),
     path('receipts/<str:receipt_ref>/print/', views.receipt_printable_view, name='portal_receipt_printable'),
     path('invoices/<str:invoice_num>/print/', views.invoice_printable_view, name='portal_invoice_printable'),

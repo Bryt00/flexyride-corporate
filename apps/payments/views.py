@@ -5,17 +5,25 @@ from decimal import Decimal
 from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import HttpResponse
+from django.urls import reverse
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib import messages
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Sum
 
 from bookings.models import TransportationRequest
 from payments.models import PaymentTransaction, PaymentReceipt, Invoice
-from payments import paystack
+from payments import paystack, stripe_client
+from payments.services import (
+    mark_payment_failed,
+    supersede_pending_payments,
+    sync_stripe_refund_webhook,
+)
 from feedback.models import BookingTimeline
 from notifications.models import Notification
+from notifications.email_service import send_payment_receipt_email
 from notifications.webpush import dispatch_notification
 from portal.selectors import _get_customer_company, get_broker_context, get_provider_context
 from portal.services import handle_broker_post, handle_provider_post
@@ -39,7 +47,11 @@ def payment_view(request, request_id='FRC-00000000'):
                 'quote': quote,
                 'request_id': request_id,
                 'active_tab': 'requests',
-                'currency': getattr(settings, 'PAYSTACK_CURRENCY', 'GHS'),
+                'currency': (
+                    stripe_client.get_currency()
+                    if getattr(settings, 'PAYMENT_PROVIDER', 'stripe') == 'stripe'
+                    else getattr(settings, 'PAYSTACK_CURRENCY', 'GHS')
+                ),
                 'maintenance_message': getattr(
                     settings,
                     'PAYMENT_MAINTENANCE_MESSAGE',
@@ -50,6 +62,84 @@ def payment_view(request, request_id='FRC-00000000'):
         )
 
     payment_ref = f"PAY-{req.request_number[-8:]}-{uuid.uuid4().hex[:6].upper()}"
+    provider = (getattr(settings, 'PAYMENT_PROVIDER', 'stripe') or 'stripe').strip().lower()
+
+    if provider == 'stripe':
+        stripe_currency = stripe_client.get_currency()
+        if request.method == 'POST' and quote:
+            supersede_pending_payments(req, actor=request.user)
+            payment = PaymentTransaction.objects.create(
+                request=req,
+                customer_quote=quote,
+                amount=quote.final_customer_price,
+                currency=stripe_currency,
+                payment_method=PaymentTransaction.PaymentMethod.CARD,
+                transaction_reference=payment_ref,
+                status=PaymentTransaction.Status.PENDING,
+                paid_by=request.user,
+            )
+
+            success_url = (
+                request.build_absolute_uri(
+                    reverse('portal_payment_success', kwargs={'request_id': req.request_number})
+                )
+                + '?session_id={CHECKOUT_SESSION_ID}'
+            )
+            cancel_url = (
+                request.build_absolute_uri(
+                    reverse('portal_payment', kwargs={'request_id': req.request_number})
+                )
+                + '?cancelled=1'
+            )
+            provider_id = (
+                str(quote.selected_provider_quote.provider_id)
+                if quote.selected_provider_quote_id
+                else ''
+            )
+
+            session_res = stripe_client.create_checkout_session(
+                amount_in_major=quote.final_customer_price,
+                reference=payment_ref,
+                product_name=f"FlexyRide Corporate Trip {req.request_number}",
+                description=f"{req.get_journey_type_display()} • {req.pickup_address} -> {req.destination_address}",
+                success_url=success_url,
+                cancel_url=cancel_url,
+                customer_email=request.user.email or company.contact_email,
+                currency=stripe_currency,
+                metadata={
+                    'request_number': req.request_number,
+                    'request_id': str(req.id),
+                    'quote_id': str(quote.id),
+                    'payment_reference': payment_ref,
+                    'paid_by_id': str(request.user.id),
+                    'provider_id': provider_id,
+                    'provider_cost': str(quote.provider_cost),
+                    'margin_amount': str(quote.margin_amount),
+                },
+            )
+            if session_res.get('success') and session_res.get('checkout_url'):
+                payment.gateway_reference = session_res.get('session_id', '')
+                payment.save(update_fields=['gateway_reference'])
+                return redirect(session_res['checkout_url'])
+
+            err_msg = session_res.get('message') or 'Unable to start Stripe Checkout. Please try again.'
+            mark_payment_failed(payment, failure_reason=err_msg, actor=request.user, gateway_label='Stripe')
+            messages.error(request, err_msg)
+
+        last_failed_payment = req.payments.filter(status=PaymentTransaction.Status.FAILED).order_by('-created_at').first()
+        return render(request, 'payments/payment.html', {
+            'req': req,
+            'quote': quote,
+            'request_id': request_id,
+            'active_tab': 'requests',
+            'payment_provider': 'stripe',
+            'payment_ref': payment_ref,
+            'stripe_configured': stripe_client.is_configured(),
+            'stripe_currency': stripe_currency,
+            'checkout_cancelled': request.GET.get('cancelled') == '1',
+            'last_failed_payment': last_failed_payment,
+        })
+
     paystack_public_key = paystack.get_public_key()
     paystack_currency = paystack.get_currency()
     paystack_amount_subunits = int(quote.final_customer_price * 100) if quote else 0
@@ -60,7 +150,6 @@ def payment_view(request, request_id='FRC-00000000'):
         if quote.selected_provider_quote and quote.selected_provider_quote.provider.paystack_subaccount_code:
             paystack_subaccount_code = quote.selected_provider_quote.provider.paystack_subaccount_code
         paystack_transaction_charge = int(quote.margin_amount * 100)
-
 
     if request.method == 'POST' and quote:
         payment_method = request.POST.get('payment_method', 'MOBILE_MONEY')
@@ -118,6 +207,7 @@ def payment_view(request, request_id='FRC-00000000'):
         'quote': quote,
         'request_id': request_id,
         'active_tab': 'requests',
+        'payment_provider': 'paystack',
         'payment_ref': payment_ref,
         'paystack_public_key': paystack_public_key,
         'paystack_currency': paystack_currency,
@@ -127,13 +217,85 @@ def payment_view(request, request_id='FRC-00000000'):
     })
 
 
+def _finalize_successful_payment(
+    payment: PaymentTransaction,
+    *,
+    gateway_reference: str = '',
+    actor=None,
+    gateway_label: str = 'Stripe',
+) -> None:
+    """Idempotently marks a payment successful, issues receipt, confirms trip, and notifies customer."""
+    with transaction.atomic():
+        locked = PaymentTransaction.objects.select_for_update().select_related('request').get(pk=payment.pk)
+        was_successful = locked.status == PaymentTransaction.Status.SUCCESSFUL
+        if gateway_reference:
+            locked.gateway_reference = gateway_reference
+        locked.status = PaymentTransaction.Status.SUCCESSFUL
+        if not locked.payment_date:
+            locked.payment_date = timezone.now()
+        locked.save()
+
+        receipt_obj, _ = PaymentReceipt.objects.get_or_create(transaction=locked)
+
+        req = locked.request
+        if req.booking_status != TransportationRequest.BookingStatus.CONFIRMED:
+            previous_status = req.booking_status
+            req.booking_status = TransportationRequest.BookingStatus.CONFIRMED
+            req.save()
+        else:
+            previous_status = req.booking_status
+
+        if not was_successful:
+            BookingTimeline.objects.create(  # type: ignore
+                request=req,
+                action_type='STATUS_CHANGE',
+                previous_status=previous_status,
+                new_status='CONFIRMED',
+                actor=actor,
+                description=(
+                    f"Payment of {locked.currency} {locked.amount:,.2f} verified via "
+                    f"{gateway_label} ({locked.get_payment_method_display()})."
+                ),
+            )
+            recipient = actor or req.requester
+            if recipient:
+                dispatch_notification(
+                    user=recipient,
+                    request_obj=req,
+                    title="Payment Authorized",
+                    message=f"Your trip {req.request_number} is confirmed. Payment ref: {locked.transaction_reference}.",
+                    notification_type=Notification.NotificationType.PAYMENT_CONFIRMED,
+                    url=f"/portal/bookings/{req.request_number}/confirmed/",
+                )
+            send_payment_receipt_email(locked, receipt_obj)
+
+
 @login_required
 @user_passes_test(is_corporate)
 def payment_success_view(request, request_id='FRC-00000000'):
-    """Screen 13: Payment Success Receipt — Shows real transaction data."""
+    """Screen 13: Payment Success Receipt — Verifies Stripe Checkout return and shows receipt."""
     company = _get_customer_company(request.user)
     req = get_object_or_404(TransportationRequest, request_number=request_id, customer=company)
-    payment = req.payments.order_by('-created_at').first()
+    session_id = request.GET.get('session_id', '').strip()
+
+    payment = None
+    if session_id:
+        payment = req.payments.filter(gateway_reference=session_id).order_by('-created_at').first()
+        if not payment:
+            payment = req.payments.order_by('-created_at').first()
+        if payment and payment.status != PaymentTransaction.Status.SUCCESSFUL:
+            session_info = stripe_client.retrieve_checkout_session(session_id)
+            if session_info.get('paid'):
+                _finalize_successful_payment(
+                    payment,
+                    gateway_reference=session_info.get('payment_intent_id') or session_id,
+                    actor=request.user,
+                    gateway_label='Stripe Checkout',
+                )
+                payment.refresh_from_db()
+    else:
+        payment = req.payments.order_by('-created_at').first()
+
     quote = req.customer_quotes.order_by('-created_at').first()
 
     return render(request, 'payments/payment_success.html', {
@@ -248,6 +410,69 @@ def paystack_webhook_view(request):
                     notification_type=Notification.NotificationType.PAYMENT_CONFIRMED,
                     url=f"/portal/bookings/{req.request_number}/confirmed/"
                 )
+
+    return HttpResponse("Webhook received", status=200)
+
+
+@csrf_exempt
+def stripe_webhook_view(request):
+    """Stripe Webhook Receiver with Stripe-Signature verification."""
+    if request.method != 'POST':
+        return HttpResponse("Method not allowed", status=405)
+
+    signature = request.META.get('HTTP_STRIPE_SIGNATURE', '')
+    try:
+        event = stripe_client.construct_webhook_event(request.body, signature)
+    except Exception:
+        return HttpResponse("Invalid webhook signature", status=400)
+
+    event_type = event.get('type', '')
+    obj = (event.get('data') or {}).get('object') or {}
+
+    if event_type == 'checkout.session.completed' and obj.get('payment_status') == 'paid':
+        session_id = obj.get('id', '')
+        ref = obj.get('client_reference_id') or (obj.get('metadata') or {}).get('payment_reference', '')
+        payment = (
+            PaymentTransaction.objects.filter(gateway_reference=session_id).first()
+            or (PaymentTransaction.objects.filter(transaction_reference=ref).first() if ref else None)
+        )
+        if payment:
+            gateway_ref = obj.get('payment_intent') or session_id
+            _finalize_successful_payment(
+                payment,
+                gateway_reference=str(gateway_ref),
+                gateway_label='Stripe Webhook',
+            )
+    elif event_type in ('checkout.session.expired', 'checkout.session.async_payment_failed'):
+        session_id = obj.get('id', '')
+        ref = obj.get('client_reference_id') or (obj.get('metadata') or {}).get('payment_reference', '')
+        payment = (
+            (PaymentTransaction.objects.filter(gateway_reference=session_id).first() if session_id else None)
+            or (PaymentTransaction.objects.filter(transaction_reference=ref).first() if ref else None)
+        )
+        if payment:
+            reason = (
+                'Stripe Checkout session expired before payment completed.'
+                if event_type == 'checkout.session.expired'
+                else 'Asynchronous Stripe payment failed to clear.'
+            )
+            mark_payment_failed(payment, failure_reason=reason, gateway_label='Stripe Webhook')
+    elif event_type == 'payment_intent.payment_failed':
+        pi_id = obj.get('id', '')
+        meta = obj.get('metadata') or {}
+        ref = meta.get('payment_reference', '')
+        payment = (
+            (PaymentTransaction.objects.filter(gateway_reference=pi_id).first() if pi_id else None)
+            or (PaymentTransaction.objects.filter(transaction_reference=ref).first() if ref else None)
+        )
+        if payment:
+            err_info = obj.get('last_payment_error') or {}
+            reason = err_info.get('message') or err_info.get('code') or 'Card authorization was declined.'
+            mark_payment_failed(payment, failure_reason=str(reason), gateway_label='Stripe Webhook')
+    elif event_type == 'charge.refunded':
+        pi_id = obj.get('payment_intent') or ''
+        amount_refunded = int(obj.get('amount_refunded') or 0)
+        sync_stripe_refund_webhook(str(pi_id), amount_refunded)
 
     return HttpResponse("Webhook received", status=200)
 

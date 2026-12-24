@@ -55,8 +55,9 @@ pywebpush>=1.14.0
 cryptography>=42.0.0
 
 # ------------------------------------------------------------------------------
-# 9. HTTP Client & Third-Party APIs (Paystack, Google Maps, SMS Gateways)
+# 9. HTTP Client & Third-Party APIs (Stripe, Google Maps, SMS Gateways)
 # ------------------------------------------------------------------------------
+stripe>=11.0.0
 requests>=2.31.0
 google-auth>=2.28.0
 urllib3>=2.2.0

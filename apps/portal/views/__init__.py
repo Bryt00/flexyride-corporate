@@ -75,6 +75,7 @@ from payments.views import (
     customer_invoices_view,
     receipt_printable_view,
     invoice_printable_view,
+    stripe_webhook_view,
     paystack_webhook_view,
     broker_financials_view,
     provider_payouts_view,

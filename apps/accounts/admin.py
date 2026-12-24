@@ -1,4 +1,5 @@
 from django import forms
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import Group
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin, GroupAdmin as BaseGroupAdmin
@@ -180,13 +181,14 @@ class ProviderCompanyAdminForm(forms.ModelForm):
         if bank and account_num:
             account_num = account_num.strip().replace(' ', '')
             cleaned_data['account_number'] = account_num
-            from payments import paystack
-            res = paystack.resolve_account_number(account_num, bank)
-            if res.get('success') and res.get('account_name'):
-                cleaned_data['account_name'] = res['account_name']
-            elif not res.get('success') and 'unreachable' not in res.get('message', '').lower():
-                # Only raise error if Paystack explicitly rejected the account details
-                self.add_error('account_number', f"Paystack account validation error: {res.get('message')}")
+            if getattr(settings, 'PAYMENT_PROVIDER', 'stripe') == 'paystack':
+                from payments import paystack
+                res = paystack.resolve_account_number(account_num, bank)
+                if res.get('success') and res.get('account_name'):
+                    cleaned_data['account_name'] = res['account_name']
+                elif not res.get('success') and 'unreachable' not in res.get('message', '').lower():
+                    # Only raise error if Paystack explicitly rejected the account details
+                    self.add_error('account_number', f"Paystack account validation error: {res.get('message')}")
         return cleaned_data
 
 

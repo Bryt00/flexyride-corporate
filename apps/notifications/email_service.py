@@ -979,4 +979,210 @@ def _send_ride_reminder_email_worker(request_obj, reminder_type='2h'):
     return sent_count > 0
 
 
+def _resolve_corporate_recipient(request_obj, preferred_user=None):
+    """Resolves (recipient_user, recipient_email, recipient_name) for corporate alerts."""
+    recipient_user = preferred_user or getattr(request_obj, 'requester', None)
+    recipient_email = None
+    if recipient_user and getattr(recipient_user, 'email', None):
+        recipient_email = recipient_user.email
+    elif request_obj and getattr(request_obj, 'customer', None):
+        recipient_email = getattr(request_obj.customer, 'billing_email', None) or getattr(request_obj.customer, 'contact_email', None)
+    recipient_name = (
+        recipient_user.get_full_name() or recipient_user.username
+        if recipient_user
+        else (request_obj.customer.company_name if request_obj and request_obj.customer else 'Valued Client')
+    )
+    return recipient_user, recipient_email, recipient_name
+
+
+def _deliver_transactional_email(
+    *,
+    recipient_user,
+    recipient_email: str,
+    request_obj,
+    subject: str,
+    template_name: str,
+    context: dict,
+    notification_type: str,
+    sent_message: str,
+) -> bool:
+    """Renders, delivers, and logs an HTML transactional email to Notification."""
+    try:
+        html_content = render_to_string(template_name, context)
+        text_content = strip_tags(html_content)
+        from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', 'FlexyRide Operations <operations@flexyridegh.com>')
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=text_content,
+            from_email=from_email,
+            to=[recipient_email],
+            reply_to=get_reply_to_email(),
+        )
+        msg.attach_alternative(html_content, 'text/html')
+        msg.send(fail_silently=False)
+
+        Notification.objects.create(
+            recipient=recipient_user,
+            request=request_obj,
+            channel=Notification.Channel.EMAIL,
+            notification_type=notification_type,
+            title=subject,
+            message=sent_message,
+            delivery_status=Notification.DeliveryStatus.SENT,
+            sent_at=timezone.now(),
+        )
+        return True
+    except Exception as exc:
+        logger.error("Failed to send %s to %s: %s", template_name, recipient_email, exc)
+        if recipient_user:
+            Notification.objects.create(
+                recipient=recipient_user,
+                request=request_obj,
+                channel=Notification.Channel.EMAIL,
+                notification_type=notification_type,
+                title=subject,
+                message=f"Failed sending email to {recipient_email}: {exc}",
+                delivery_status=Notification.DeliveryStatus.FAILED,
+            )
+        return False
+
+
+# ==============================================================================
+# 8. Payment Failure & Retry Reinstatement Email
+# ==============================================================================
+
+def send_payment_failed_email(payment_transaction, failure_reason='', async_send=None):
+    """Notifies corporate customer when payment fails/expires with a direct checkout retry URL."""
+    if should_send_async(async_send):
+        try:
+            from notifications.tasks import send_payment_failed_email_async
+            celery_task = send_payment_failed_email_async
+            celery_args = (payment_transaction.id, failure_reason)
+        except Exception:
+            celery_task = None
+            celery_args = ()
+
+        _dispatch_async(
+            worker_func=_send_payment_failed_email_worker,
+            worker_args=(payment_transaction, failure_reason),
+            celery_task=celery_task,
+            celery_args=celery_args,
+        )
+        return True
+    return _send_payment_failed_email_worker(payment_transaction, failure_reason)
+
+
+def _send_payment_failed_email_worker(payment_transaction, failure_reason=''):
+    req = payment_transaction.request
+    recipient_user, recipient_email, recipient_name = _resolve_corporate_recipient(
+        req, preferred_user=getattr(payment_transaction, 'paid_by', None)
+    )
+    if not recipient_email:
+        logger.warning("No recipient email found for failed payment %s", payment_transaction.transaction_reference)
+        return False
+
+    site_url = getattr(settings, 'SITE_URL', 'https://flexyridegh.com').rstrip('/')
+    retry_url = f"{site_url}/requests/{req.request_number}/pay/" if req else f"{site_url}/dashboard/"
+    subject = f"Action Required: Payment Retry for Booking {req.request_number}"
+
+    return _deliver_transactional_email(
+        recipient_user=recipient_user,
+        recipient_email=recipient_email,
+        request_obj=req,
+        subject=subject,
+        template_name='notifications/emails/payment_failed_email.html',
+        context={
+            'payment': payment_transaction,
+            'request': req,
+            'quote': payment_transaction.customer_quote,
+            'recipient_name': recipient_name,
+            'failure_reason': failure_reason or 'Your payment was not completed.',
+            'retry_url': retry_url,
+            'support_email': getattr(settings, 'DEFAULT_FROM_EMAIL', 'operations@flexyridegh.com'),
+        },
+        notification_type=Notification.NotificationType.PAYMENT_CONFIRMED,
+        sent_message=f"Payment failure & retry notice dispatched to {recipient_email} for {payment_transaction.transaction_reference}.",
+    )
+
+
+# ==============================================================================
+# 9. Cancellation & Refund Confirmation Email
+# ==============================================================================
+
+def send_cancellation_refund_email(
+    request_obj,
+    cancellation_req,
+    payment_transaction=None,
+    refund_info=None,
+    async_send=None,
+):
+    """Sends booking cancellation breakdown, fee policy tier, and Stripe refund status email."""
+    if should_send_async(async_send):
+        try:
+            from notifications.tasks import send_cancellation_refund_email_async
+            celery_task = send_cancellation_refund_email_async
+            celery_args = (
+                request_obj.id,
+                cancellation_req.id,
+                payment_transaction.id if payment_transaction else None,
+                refund_info or {},
+            )
+        except Exception:
+            celery_task = None
+            celery_args = ()
+
+        _dispatch_async(
+            worker_func=_send_cancellation_refund_email_worker,
+            worker_args=(request_obj, cancellation_req, payment_transaction, refund_info or {}),
+            celery_task=celery_task,
+            celery_args=celery_args,
+        )
+        return True
+    return _send_cancellation_refund_email_worker(request_obj, cancellation_req, payment_transaction, refund_info or {})
+
+
+def _send_cancellation_refund_email_worker(request_obj, cancellation_req, payment_transaction=None, refund_info=None):
+    recipient_user, recipient_email, recipient_name = _resolve_corporate_recipient(
+        request_obj,
+        preferred_user=getattr(payment_transaction, 'paid_by', None) or getattr(cancellation_req, 'cancelled_by', None),
+    )
+    if not recipient_email:
+        logger.warning("No recipient email found for cancellation on %s", request_obj.request_number)
+        return False
+
+    site_url = getattr(settings, 'SITE_URL', 'https://flexyridegh.com').rstrip('/')
+    details_url = f"{site_url}/requests/{request_obj.request_number}/details/"
+    currency = getattr(payment_transaction, 'currency', None) or getattr(settings, 'STRIPE_CURRENCY', 'GBP')
+    refund_info = refund_info or {}
+
+    if cancellation_req.refund_amount and cancellation_req.refund_amount > 0:
+        subject = f"Cancellation & Refund Update — {request_obj.request_number} ({currency} {cancellation_req.refund_amount:,.2f})"
+    else:
+        subject = f"Booking Cancelled — {request_obj.request_number}"
+
+    return _deliver_transactional_email(
+        recipient_user=recipient_user,
+        recipient_email=recipient_email,
+        request_obj=request_obj,
+        subject=subject,
+        template_name='notifications/emails/cancellation_refund_email.html',
+        context={
+            'request': request_obj,
+            'cancellation': cancellation_req,
+            'payment': payment_transaction,
+            'currency': currency,
+            'refund_info': refund_info,
+            'recipient_name': recipient_name,
+            'details_url': details_url,
+            'support_email': getattr(settings, 'DEFAULT_FROM_EMAIL', 'operations@flexyridegh.com'),
+        },
+        notification_type=Notification.NotificationType.CANCELLATION,
+        sent_message=(
+            f"Cancellation & refund notice sent to {recipient_email} for {request_obj.request_number} "
+            f"(refund {currency} {cancellation_req.refund_amount:,.2f}, fee {currency} {cancellation_req.cancellation_fee:,.2f})."
+        ),
+    )
+
+
+
 

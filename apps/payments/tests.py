@@ -2,19 +2,21 @@ from decimal import Decimal
 import json
 from unittest.mock import patch, MagicMock
 from django.test import TestCase, Client, override_settings
+from django.core import mail
 from django.urls import reverse
 from django.utils import timezone
 from django.conf import settings
 
 from accounts.models import User, ProviderCompany, CorporateCustomer, CompanyEmployee
-from bookings.models import TransportationRequest, PassengerInfo
+from bookings.models import CancellationRequest, TransportationRequest, PassengerInfo
 from fleet.models import VehicleCategoryRate
+from notifications.models import Notification
 from quotations.models import ProviderQuoteRequest, ProviderQuote, CustomerQuote
-from payments.models import PaymentTransaction
-from payments import paystack
+from payments.models import PaymentTransaction, PaymentReceipt, PaymentReceipt
+from payments import paystack, stripe_client, stripe_client
 
 
-@override_settings(PAYMENT_MAINTENANCE_MODE=False)
+@override_settings(PAYMENT_MAINTENANCE_MODE=False, PAYMENT_PROVIDER='paystack')
 class PaystackSplitCheckoutTests(TestCase):
     def setUp(self):
         self.client = Client()
@@ -276,3 +278,421 @@ class PaymentMaintenanceModeTests(TestCase):
 
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
+
+
+@override_settings(
+    PAYMENT_MAINTENANCE_MODE=False,
+    PAYMENT_PROVIDER='stripe',
+    STRIPE_SECRET_KEY='sk_test_mock_key',
+    STRIPE_PUBLISHABLE_KEY='pk_test_mock_key',
+    STRIPE_WEBHOOK_SECRET='whsec_mock_secret',
+    STRIPE_CURRENCY='GBP',
+)
+class StripeCheckoutTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.customer_user = User.objects.create_user(
+            username='stripe_corp_user',
+            email='stripe_user@apexenergy.gh',
+            role=User.Role.CUSTOMER,
+            password='TestPassword123!',
+        )
+        self.company = CorporateCustomer.objects.create(
+            company_name='Stripe Energy Ltd',
+            contact_email='stripe_user@apexenergy.gh',
+            contact_phone='+44 20 7946 0999',
+            status=CorporateCustomer.Status.APPROVED,
+            preferred_currency='GBP',
+        )
+        CompanyEmployee.objects.create(
+            company=self.company,
+            user=self.customer_user,
+            can_approve_requests=True,
+        )
+        self.provider = ProviderCompany.objects.create(
+            company_name='Goldstar VIP Transit',
+            registration_number='DVLA-STRIPE-001',
+            contact_person='Kofi Mensah',
+            phone='+233 24 111 2222',
+            email='dispatch@goldstar.gh',
+            address='10 Independence Ave, Accra',
+            status=ProviderCompany.Status.APPROVED,
+        )
+        self.trip_request = TransportationRequest.objects.create(
+            request_number='FRC-20261218-0001',
+            customer=self.company,
+            requester=self.customer_user,
+            journey_type='ONE_WAY',
+            pickup_address='Airport City, Accra',
+            destination_address='Ridge, Accra',
+            departure_datetime=timezone.now() + timezone.timedelta(days=1),
+            requested_vehicle_category='EXECUTIVE',
+            passenger_count=2,
+            booking_status=TransportationRequest.BookingStatus.QUOTE_AVAILABLE,
+        )
+        broker = User.objects.create_user(
+            username='stripe_broker',
+            email='stripe_broker@flexyride.com',
+            role=User.Role.BROKER,
+            is_staff=True,
+            password='TestPassword123!',
+        )
+        pqr = ProviderQuoteRequest.objects.create(
+            request=self.trip_request,
+            provider=self.provider,
+            status=ProviderQuoteRequest.Status.RESPONDED,
+        )
+        pq = ProviderQuote.objects.create(
+            quote_request=pqr,
+            provider=self.provider,
+            offered_cost=Decimal('1000.00'),
+            status=ProviderQuote.Status.ACCEPTED_BY_BROKER,
+        )
+        self.quote = CustomerQuote.objects.create(
+            request=self.trip_request,
+            selected_provider_quote=pq,
+            provider_cost=Decimal('1000.00'),
+            margin_amount=Decimal('250.00'),
+            final_customer_price=Decimal('1250.00'),
+            status=CustomerQuote.Status.SENT,
+            created_by=broker,
+        )
+
+    def test_get_checkout_renders_stripe_page(self):
+        self.client.login(username='stripe_corp_user', password='TestPassword123!')
+        url = reverse('portal_payment', kwargs={'request_id': self.trip_request.request_number})
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Pay GBP 1250.00 via Stripe')
+        self.assertNotContains(response, 'js.paystack.co')
+
+    @patch('stripe.checkout.Session.create')
+    def test_post_checkout_creates_session_and_redirects(self, mock_session_create):
+        mock_session_create.return_value = MagicMock(
+            id='cs_test_session_123',
+            url='https://checkout.stripe.com/c/pay/cs_test_session_123',
+            payment_status='unpaid',
+        )
+        self.client.login(username='stripe_corp_user', password='TestPassword123!')
+        url = reverse('portal_payment', kwargs={'request_id': self.trip_request.request_number})
+
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], 'https://checkout.stripe.com/c/pay/cs_test_session_123')
+
+        tx = PaymentTransaction.objects.get(request=self.trip_request)
+        self.assertEqual(tx.status, PaymentTransaction.Status.PENDING)
+        self.assertEqual(tx.gateway_reference, 'cs_test_session_123')
+        self.assertEqual(tx.currency, 'GBP')
+
+        kwargs = mock_session_create.call_args.kwargs
+        self.assertEqual(kwargs['line_items'][0]['price_data']['currency'], 'gbp')
+        self.assertEqual(kwargs['line_items'][0]['price_data']['unit_amount'], 125000)
+        self.assertEqual(kwargs['metadata']['margin_amount'], '250.00')
+
+    @patch('stripe.checkout.Session.retrieve')
+    def test_payment_success_verifies_session_and_confirms_trip(self, mock_retrieve):
+        tx = PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-STRIPE-001',
+            gateway_reference='cs_test_paid_123',
+            status=PaymentTransaction.Status.PENDING,
+            paid_by=self.customer_user,
+        )
+        mock_retrieve.return_value = MagicMock(
+            id='cs_test_paid_123',
+            payment_status='paid',
+            payment_intent=MagicMock(id='pi_test_999'),
+            amount_total=125000,
+            currency='gbp',
+            client_reference_id='PAY-STRIPE-001',
+            metadata={'request_number': self.trip_request.request_number},
+        )
+        self.client.login(username='stripe_corp_user', password='TestPassword123!')
+        url = reverse('portal_payment_success', kwargs={'request_id': self.trip_request.request_number})
+
+        response = self.client.get(url, {'session_id': 'cs_test_paid_123'})
+        self.assertEqual(response.status_code, 200)
+
+        tx.refresh_from_db()
+        self.trip_request.refresh_from_db()
+        self.assertEqual(tx.status, PaymentTransaction.Status.SUCCESSFUL)
+        self.assertEqual(tx.gateway_reference, 'pi_test_999')
+        self.assertEqual(self.trip_request.booking_status, TransportationRequest.BookingStatus.CONFIRMED)
+        self.assertEqual(PaymentReceipt.objects.filter(transaction=tx).count(), 1)
+
+    @patch('stripe.Webhook.construct_event')
+    def test_stripe_webhook_confirms_checkout_and_rejects_invalid_signature(self, mock_construct):
+        tx = PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-HOOK-001',
+            gateway_reference='cs_test_hook_123',
+            status=PaymentTransaction.Status.PENDING,
+            paid_by=self.customer_user,
+        )
+        webhook_url = reverse('portal_stripe_webhook')
+
+        mock_construct.side_effect = ValueError('bad signature')
+        bad_resp = self.client.post(
+            webhook_url,
+            data=b'{}',
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE='t=1,v1=invalid',
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        mock_construct.side_effect = None
+        mock_construct.return_value = {
+            'type': 'checkout.session.completed',
+            'data': {
+                'object': {
+                    'id': 'cs_test_hook_123',
+                    'payment_status': 'paid',
+                    'payment_intent': 'pi_test_hook_888',
+                    'client_reference_id': 'PAY-HOOK-001',
+                    'metadata': {'payment_reference': 'PAY-HOOK-001'},
+                }
+            },
+        }
+        ok_resp = self.client.post(
+            webhook_url,
+            data=b'{"id":"evt_1"}',
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE='t=1,v1=valid',
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+
+        tx.refresh_from_db()
+        self.trip_request.refresh_from_db()
+        self.assertEqual(tx.status, PaymentTransaction.Status.SUCCESSFUL)
+        self.assertEqual(tx.gateway_reference, 'pi_test_hook_888')
+        self.assertEqual(self.trip_request.booking_status, TransportationRequest.BookingStatus.CONFIRMED)
+        self.assertEqual(PaymentReceipt.objects.filter(transaction=tx).count(), 1)
+
+    @patch('stripe.checkout.Session.retrieve')
+    @patch('stripe.Webhook.construct_event')
+    def test_stripe_client_handles_real_stripe_object_instances(self, mock_construct, mock_retrieve):
+        import stripe as stripe_sdk
+        from payments import stripe_client
+
+        mock_retrieve.return_value = stripe_sdk.StripeObject.construct_from(
+            {
+                'id': 'cs_test_obj_1',
+                'payment_status': 'paid',
+                'payment_intent': {'id': 'pi_test_obj_1'},
+                'amount_total': 125000,
+                'currency': 'gbp',
+                'client_reference_id': 'PAY-OBJ-1',
+                'metadata': {'request_number': 'FRC-1'},
+            },
+            'sk_test_mock_key',
+        )
+        session_res = stripe_client.retrieve_checkout_session('cs_test_obj_1')
+        self.assertTrue(session_res['success'])
+        self.assertTrue(session_res['paid'])
+        self.assertEqual(session_res['payment_intent_id'], 'pi_test_obj_1')
+        self.assertEqual(session_res['metadata'], {'request_number': 'FRC-1'})
+
+        mock_construct.return_value = stripe_sdk.StripeObject.construct_from(
+            {
+                'id': 'evt_obj_1',
+                'type': 'checkout.session.completed',
+                'data': {'object': {'id': 'cs_test_obj_1', 'payment_status': 'paid'}},
+            },
+            'sk_test_mock_key',
+        )
+        parsed = stripe_client.construct_webhook_event(b'{}', 't=1,v1=sig')
+        self.assertEqual(parsed['id'], 'evt_obj_1')
+        self.assertEqual(parsed['data']['object']['id'], 'cs_test_obj_1')
+
+    def test_accept_quote_awaits_payment_and_success_sends_receipt_email(self):
+        self.client.login(username='stripe_corp_user', password='TestPassword123!')
+        details_url = reverse('portal_request_details', kwargs={'request_id': self.trip_request.request_number})
+
+        resp = self.client.post(details_url, {'action': 'accept_quote', 'quote_id': self.quote.id})
+        self.assertEqual(resp.status_code, 302)
+        self.trip_request.refresh_from_db()
+        self.quote.refresh_from_db()
+        self.assertEqual(self.quote.status, CustomerQuote.Status.ACCEPTED)
+        # Unpaid booking must NOT become CONFIRMED before payment settles
+        self.assertEqual(self.trip_request.booking_status, TransportationRequest.BookingStatus.AWAITING_CUSTOMER_ACCEPTANCE)
+
+    @patch('stripe.checkout.Session.expire')
+    @patch('stripe.checkout.Session.create')
+    @patch('stripe.Webhook.construct_event')
+    def test_payment_failure_reinstates_quote_notifies_and_supersedes_pending_retry(
+        self, mock_construct, mock_create, mock_expire
+    ):
+        tx = PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-FAIL-001',
+            gateway_reference='cs_test_fail_1',
+            status=PaymentTransaction.Status.PENDING,
+            paid_by=self.customer_user,
+        )
+        webhook_url = reverse('portal_stripe_webhook')
+        mock_construct.return_value = {
+            'type': 'payment_intent.payment_failed',
+            'data': {
+                'object': {
+                    'id': 'pi_failed_1',
+                    'metadata': {'payment_reference': 'PAY-FAIL-001'},
+                    'last_payment_error': {'message': 'Your card was declined.'},
+                }
+            },
+        }
+        mail.outbox.clear()
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            resp = self.client.post(
+                webhook_url,
+                data=b'{"id":"evt_fail"}',
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE='t=1,v1=valid',
+            )
+        self.assertEqual(resp.status_code, 200)
+        tx.refresh_from_db()
+        self.trip_request.refresh_from_db()
+        self.assertEqual(tx.status, PaymentTransaction.Status.FAILED)
+        self.assertNotEqual(self.trip_request.booking_status, TransportationRequest.BookingStatus.CONFIRMED)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('Action Required: Payment Retry', mail.outbox[0].subject)
+        self.assertIn('Your card was declined.', mail.outbox[0].body)
+        self.assertTrue(Notification.objects.filter(recipient=self.customer_user, request=self.trip_request).exists())
+
+        # Create a second abandoned PENDING session, then retry checkout: it must expire old session
+        PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-ABANDON-002',
+            gateway_reference='cs_test_abandoned_2',
+            status=PaymentTransaction.Status.PENDING,
+            paid_by=self.customer_user,
+        )
+        mock_create.return_value = MagicMock(
+            id='cs_test_retry_3',
+            url='https://checkout.stripe.com/c/pay/cs_test_retry_3',
+            payment_status='unpaid',
+        )
+        self.client.login(username='stripe_corp_user', password='TestPassword123!')
+        pay_url = reverse('portal_payment', kwargs={'request_id': self.trip_request.request_number})
+        get_resp = self.client.get(pay_url)
+        self.assertContains(get_resp, 'Previous Payment Attempt Failed (PAY-FAIL-001)')
+
+        post_resp = self.client.post(pay_url)
+        self.assertEqual(post_resp.status_code, 302)
+        mock_expire.assert_called_once_with('cs_test_abandoned_2', api_key='sk_test_mock_key')
+        self.assertEqual(
+            PaymentTransaction.objects.get(transaction_reference='PAY-ABANDON-002').status,
+            PaymentTransaction.Status.FAILED,
+        )
+        self.assertIn('payment_intent_data', mock_create.call_args.kwargs)
+
+    @patch('stripe.Refund.create')
+    def test_cancellation_refund_tiers_and_email(self, mock_refund_create):
+        from payments.services import evaluate_cancellation_policy, process_booking_cancellation
+
+        # 1. >24h before pickup -> 100% full refund via Stripe + email
+        self.trip_request.departure_datetime = timezone.now() + timezone.timedelta(days=3)
+        self.trip_request.booking_status = TransportationRequest.BookingStatus.CONFIRMED
+        self.trip_request.save()
+        tx = PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-REFUND-01',
+            gateway_reference='pi_test_refund_01',
+            status=PaymentTransaction.Status.SUCCESSFUL,
+            paid_by=self.customer_user,
+            payment_date=timezone.now(),
+        )
+        mock_refund_create.return_value = MagicMock(id='re_test_100', status='succeeded', amount=125000)
+        mail.outbox.clear()
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            result = process_booking_cancellation(
+                self.trip_request,
+                actor=self.customer_user,
+                reason='Meeting moved online',
+            )
+        tx.refresh_from_db()
+        self.trip_request.refresh_from_db()
+        self.assertEqual(result['policy']['tier'], 'FULL_REFUND_24H_PLUS')
+        self.assertEqual(result['policy']['refund_amount'], Decimal('1250.00'))
+        self.assertEqual(result['policy']['cancellation_fee'], Decimal('0.00'))
+        self.assertEqual(tx.status, PaymentTransaction.Status.REFUNDED)
+        self.assertEqual(self.trip_request.booking_status, TransportationRequest.BookingStatus.CANCELLED)
+        self.assertEqual(mock_refund_create.call_args.kwargs['amount'], 125000)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('Cancellation & Refund Update', mail.outbox[0].subject)
+        self.assertIn('1250.00', mail.outbox[0].body)
+
+        # 2. 2-24h before pickup -> 25% fee, 75% refund; <2h -> non-refundable
+        self.trip_request.departure_datetime = timezone.now() + timezone.timedelta(hours=10)
+        partial = evaluate_cancellation_policy(self.trip_request, Decimal('1250.00'))
+        self.assertEqual(partial['tier'], 'PARTIAL_FEE_2H_TO_24H')
+        self.assertEqual(partial['cancellation_fee'], Decimal('312.50'))
+        self.assertEqual(partial['refund_amount'], Decimal('937.50'))
+
+        self.trip_request.departure_datetime = timezone.now() + timezone.timedelta(minutes=45)
+        late = evaluate_cancellation_policy(self.trip_request, Decimal('1250.00'))
+        self.assertEqual(late['tier'], 'NON_REFUNDABLE_UNDER_2H')
+        self.assertEqual(late['cancellation_fee'], Decimal('1250.00'))
+        self.assertEqual(late['refund_amount'], Decimal('0.00'))
+
+    @patch('stripe.Webhook.construct_event')
+    def test_charge_refunded_webhook_reconciles_transaction_and_cancellation(self, mock_construct):
+        tx = PaymentTransaction.objects.create(
+            request=self.trip_request,
+            customer_quote=self.quote,
+            amount=Decimal('1250.00'),
+            currency='GBP',
+            payment_method=PaymentTransaction.PaymentMethod.CARD,
+            transaction_reference='PAY-HOOK-REFUND',
+            gateway_reference='pi_hook_refund_1',
+            status=PaymentTransaction.Status.SUCCESSFUL,
+            paid_by=self.customer_user,
+        )
+        cancel_req = CancellationRequest.objects.create(
+            request=self.trip_request,
+            cancelled_by=self.customer_user,
+            reason='Pending Stripe settlement',
+            status=CancellationRequest.Status.PENDING,
+        )
+        mock_construct.return_value = {
+            'type': 'charge.refunded',
+            'data': {
+                'object': {
+                    'payment_intent': 'pi_hook_refund_1',
+                    'amount_refunded': 125000,
+                }
+            },
+        }
+        resp = self.client.post(
+            reverse('portal_stripe_webhook'),
+            data=b'{"id":"evt_refund"}',
+            content_type='application/json',
+            HTTP_STRIPE_SIGNATURE='t=1,v1=valid',
+        )
+        self.assertEqual(resp.status_code, 200)
+        tx.refresh_from_db()
+        cancel_req.refresh_from_db()
+        self.assertEqual(tx.status, PaymentTransaction.Status.REFUNDED)
+        self.assertEqual(cancel_req.status, CancellationRequest.Status.APPROVED)
+        self.assertEqual(cancel_req.refund_amount, Decimal('1250.00'))

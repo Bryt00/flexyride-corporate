@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING
 
+from django.conf import settings
 from django.db import models
 from django.contrib.auth.models import AbstractUser, UserManager
 
@@ -334,7 +335,9 @@ class ProviderCompany(models.Model):
 
     @property
     def paystack_ready(self) -> bool:
-        """Returns True if Paystack subaccount is created and linked."""
+        """Returns True if payout configuration is ready for the active payment provider."""
+        if getattr(settings, 'PAYMENT_PROVIDER', 'stripe') != 'paystack':
+            return self.has_payout_details
         return bool(self.paystack_subaccount_code and not self.paystack_subaccount_status.lower().startswith('error'))
 
     def is_eligible_for_booking(self, requires_online_payment=False) -> tuple[bool, str]:
@@ -378,6 +381,8 @@ class ProviderCompany(models.Model):
         # Saves that only persist sync results must not trigger another sync (prevents recursion).
         if update_fields is not None and set(update_fields) <= self.SUBACCOUNT_RESULT_FIELDS:
             return
+        if getattr(settings, 'PAYMENT_PROVIDER', 'stripe') != 'paystack':
+            return
         if self.status != self.Status.APPROVED or not self.has_payout_details:
             return
 
@@ -403,6 +408,13 @@ class ProviderCompany(models.Model):
         """Creates or updates this provider's Paystack subaccount and records the outcome."""
         from django.utils import timezone
         from payments import paystack
+
+        if getattr(settings, 'PAYMENT_PROVIDER', 'stripe') != 'paystack':
+            return {
+                "success": True,
+                "skipped": True,
+                "message": "Paystack subaccount sync skipped (active gateway is Stripe).",
+            }
 
         if not self.has_payout_details:
             return {"success": False, "message": "Settlement bank and account number are required."}

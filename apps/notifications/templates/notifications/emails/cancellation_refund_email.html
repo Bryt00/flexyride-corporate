@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cancellation &amp; Refund Summary: {{ request.request_number }}</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; background: #f8f9fa; color: #212529; margin: 0; padding: 24px 12px; }
+        .card { max-width: 600px; margin: 0 auto; background: #ffffff; border: 1px solid #dee2e6; border-radius: 6px; padding: 28px; }
+        .subtitle { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #73A233; margin: 0 0 6px; }
+        h1 { font-size: 22px; font-weight: 700; color: #212529; margin: 0; }
+        .bar { width: 48px; height: 3px; background: #8CC63F; margin: 12px 0 20px; }
+        .box { background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 4px; padding: 16px; margin: 18px 0; }
+        .row { display: flex; justify-content: space-between; font-size: 14px; padding: 6px 0; border-bottom: 1px solid #e9ecef; }
+        .row:last-child { border-bottom: none; }
+        .label { color: #555555; }
+        .val { font-weight: 700; color: #212529; }
+        .btn { display: inline-block; background: #212529; color: #ffffff; border: 2px solid #212529; border-radius: 4px; padding: 10px 18px; font-size: 14px; font-weight: 600; text-decoration: none; }
+        .footer { font-size: 12px; color: #797979; margin-top: 24px; border-top: 1px solid #dee2e6; padding-top: 14px; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <p class="subtitle">Cancellation &amp; Refund Policy</p>
+        <h1>Booking {{ request.request_number }} Cancelled</h1>
+        <div class="bar"></div>
+
+        <p>Hello {{ recipient_name }},</p>
+        <p>Your cancellation request for <strong>{{ request.request_number }}</strong> has been recorded under our corporate cancellation policy.</p>
+
+        <div class="box">
+            <div class="row"><span class="label">Policy Applied</span><span class="val">{{ cancellation.policy_applied }}</span></div>
+            <div class="row"><span class="label">Cancellation Fee</span><span class="val">{{ currency }} {{ cancellation.cancellation_fee|floatformat:2 }}</span></div>
+            <div class="row"><span class="label">Refund Amount</span><span class="val">{{ currency }} {{ cancellation.refund_amount|floatformat:2 }}</span></div>
+            <div class="row"><span class="label">Refund Status</span><span class="val">{% if refund_info.succeeded %}Issued to Card ({{ refund_info.refund_id|default:"Stripe" }}){% elif cancellation.refund_amount > 0 %}{{ cancellation.get_status_display }}{% else %}No Refund Due{% endif %}</span></div>
+            <div class="row"><span class="label">Reason</span><span class="val">{{ cancellation.reason }}</span></div>
+        </div>
+
+        <p><a class="btn" href="{{ details_url }}">View Booking Details</a></p>
+
+        <div class="footer">
+            FlexyRide Corporate Operations &middot; Questions? Contact {{ support_email }}
+        </div>
+    </div>
+</body>
+</html>
