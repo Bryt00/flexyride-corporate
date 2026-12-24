@@ -17,11 +17,12 @@ PROJECT_NAME="flexyride-corporate"
 USER="${SUDO_USER:-patmac}"
 [ "$USER" = "root" ] && USER="patmac"
 
-# Detect directory: prefer /opt/flexyride-corporate, fallback to script directory
-if [ -d "/opt/$PROJECT_NAME" ]; then
+# Detect directory: prefer script directory if manage.py exists, fallback to /opt/flexyride-corporate
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/manage.py" ]; then
+    PROJECT_DIR="$SCRIPT_DIR"
+elif [ -d "/opt/$PROJECT_NAME" ]; then
     PROJECT_DIR="/opt/$PROJECT_NAME"
-elif [ -f "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manage.py" ]; then
-    PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 else
     PROJECT_DIR="/opt/$PROJECT_NAME"
 fi
@@ -71,34 +72,58 @@ if [ "$DO_PULL" = true ]; then
     if [ -d ".git" ]; then
         echo -e "${YELLOW}1. Pulling latest updates from Git...${NC}"
         git config --global --add safe.directory "$PROJECT_DIR" 2>/dev/null || true
+        BEFORE_REQ_HASH="$(sha256sum "$PROJECT_DIR/requirements.txt" 2>/dev/null | awk '{print $1}')"
         sudo -u "$USER" git pull || echo -e "${RED}Git pull encountered an issue, proceeding with deployment...${NC}"
+        AFTER_REQ_HASH="$(sha256sum "$PROJECT_DIR/requirements.txt" 2>/dev/null | awk '{print $1}')"
+        if [ "$BEFORE_REQ_HASH" != "$AFTER_REQ_HASH" ]; then
+            echo -e "${BLUE}↳ Detected changes in requirements.txt after pull; new/updated packages will be installed.${NC}"
+        fi
         echo -e "${GREEN}✓ Git repository updated${NC}"
     fi
 fi
 
-# 3. Virtual Environment Setup
+# 3. Virtual Environment Setup (ensure venv exists so pip never hits system python)
 echo -e "${YELLOW}2. Activating Python virtual environment...${NC}"
-if [ -f "$PROJECT_DIR/venv/bin/activate" ]; then
-    source "$PROJECT_DIR/venv/bin/activate"
-    echo -e "${GREEN}✓ Virtual environment activated${NC}"
-elif [ -f "$PROJECT_DIR/.venv/bin/activate" ]; then
-    source "$PROJECT_DIR/.venv/bin/activate"
-    echo -e "${GREEN}✓ Virtual environment activated (.venv)${NC}"
+VENV_DIR=""
+if [ -d "$PROJECT_DIR/venv" ] && [ -f "$PROJECT_DIR/venv/bin/python" ]; then
+    VENV_DIR="$PROJECT_DIR/venv"
+elif [ -d "$PROJECT_DIR/.venv" ] && [ -f "$PROJECT_DIR/.venv/bin/python" ]; then
+    VENV_DIR="$PROJECT_DIR/.venv"
 else
-    echo -e "${RED}Warning: Virtual environment not found at $PROJECT_DIR/venv${NC}"
+    echo -e "${YELLOW}Virtual environment not found; creating $PROJECT_DIR/venv...${NC}"
+    sudo -u "$USER" python3 -m venv "$PROJECT_DIR/venv" 2>/dev/null || python3 -m venv "$PROJECT_DIR/venv"
+    VENV_DIR="$PROJECT_DIR/venv"
 fi
 
-# 4. Install / Update Requirements (if requirements.txt exists)
+# shellcheck disable=SC1091
+source "$VENV_DIR/bin/activate"
+VENV_PYTHON="$VENV_DIR/bin/python"
+echo -e "${GREEN}✓ Virtual environment activated ($VENV_DIR)${NC}"
+
+# 4. Install / Update Requirements (checks requirements.txt hash & installs any new/upgraded packages)
 if [ -f "$PROJECT_DIR/requirements.txt" ]; then
-    echo -e "${YELLOW}3. Checking Python dependencies...${NC}"
-    pip install -r "$PROJECT_DIR/requirements.txt" --quiet
-    echo -e "${GREEN}✓ Dependencies verified${NC}"
+    echo -e "${YELLOW}3. Checking requirements.txt for new or updated Python packages...${NC}"
+    REQ_HASH_FILE="$VENV_DIR/.requirements.sha256"
+    CURRENT_REQ_HASH="$(sha256sum "$PROJECT_DIR/requirements.txt" | awk '{print $1}')"
+    SAVED_REQ_HASH="$(cat "$REQ_HASH_FILE" 2>/dev/null || true)"
+
+    if [ "$CURRENT_REQ_HASH" != "$SAVED_REQ_HASH" ]; then
+        echo -e "${BLUE}↳ requirements.txt changed (or first sync). Downloading & installing packages...${NC}"
+        "$VENV_PYTHON" -m pip install --upgrade pip --quiet
+        "$VENV_PYTHON" -m pip install --upgrade -r "$PROJECT_DIR/requirements.txt"
+        echo "$CURRENT_REQ_HASH" > "$REQ_HASH_FILE"
+        echo -e "${GREEN}✓ New/updated packages installed from requirements.txt${NC}"
+    else
+        "$VENV_PYTHON" -m pip install -r "$PROJECT_DIR/requirements.txt" --quiet
+        echo -e "${GREEN}✓ All dependencies from requirements.txt verified${NC}"
+    fi
+    chown -R "$USER:$USER" "$VENV_DIR" 2>/dev/null || true
 fi
 
 # 5. Pre-flight Health Check (Prevents deploying broken code / 500 crashes)
 if [ -f "$PROJECT_DIR/manage.py" ]; then
     echo -e "${YELLOW}4. Running pre-flight system integrity check...${NC}"
-    if python manage.py check; then
+    if "$VENV_PYTHON" manage.py check; then
         echo -e "${GREEN}✓ System check passed - safe to deploy${NC}"
     else
         echo -e "${RED}✗ System check failed! Aborting deployment to prevent downtime.${NC}"
@@ -107,12 +132,12 @@ if [ -f "$PROJECT_DIR/manage.py" ]; then
 
     # 6. Database Migrations
     echo -e "${YELLOW}5. Running database migrations...${NC}"
-    python manage.py migrate --noinput
+    "$VENV_PYTHON" manage.py migrate --noinput
     echo -e "${GREEN}✓ Migrations up to date${NC}"
 
     # 7. Safe Static Files Collection (without --clear to avoid asset blips)
     echo -e "${YELLOW}6. Collecting static assets (UI updates)...${NC}"
-    python manage.py collectstatic --noinput
+    "$VENV_PYTHON" manage.py collectstatic --noinput
     echo -e "${GREEN}✓ Static files collected${NC}"
 fi
 
